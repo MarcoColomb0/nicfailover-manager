@@ -1,0 +1,61 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  pester:
+    # The scheduled task invokes powershell.exe (Windows PowerShell 5.1), while
+    # most development happens in PowerShell 7, so both editions are tested.
+    name: Pester (${{ matrix.name }})
+    runs-on: windows-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: PowerShell 7
+            shell: pwsh
+          - name: Windows PowerShell 5.1
+            shell: powershell
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Report edition
+        shell: ${{ matrix.shell }}
+        run: $PSVersionTable | Format-List
+
+      - name: Install Pester
+        shell: ${{ matrix.shell }}
+        run: |
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          # -SkipPublisherCheck is required because Windows ships a
+          # Microsoft-signed Pester 3.4.0 that this installs side-by-side with.
+          Install-Module Pester -MinimumVersion 5.5 -Scope CurrentUser -Force -SkipPublisherCheck
+          Import-Module Pester -MinimumVersion 5.0 -Force
+          "Pester $((Get-Module Pester).Version)"
+
+      - name: Run Pester
+        shell: ${{ matrix.shell }}
+        run: |
+          Import-Module Pester -MinimumVersion 5.0 -Force
+          $cfg = New-PesterConfiguration
+          $cfg.Run.Path = '.'
+          $cfg.Run.Throw = $true          # fail the step on any test failure
+          $cfg.Output.Verbosity = 'Detailed'
+          $cfg.TestResult.Enabled = $true
+          $cfg.TestResult.OutputPath = 'testResults-${{ matrix.shell }}.xml'
+          Invoke-Pester -Configuration $cfg
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testResults-${{ matrix.shell }}
+          path: testResults-${{ matrix.shell }}.xml
+          if-no-files-found: warn

@@ -1,0 +1,7 @@
+# Runtime logs. The deployed script writes to C:\ProgramData\NicFailover, but
+# ignore these in case anyone runs the scripts from a clone of this folder.
+*.log
+*.log.old
+
+# Pester output
+testResults*.xml

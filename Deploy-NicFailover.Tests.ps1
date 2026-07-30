@@ -1,0 +1,147 @@
+<#
+    Tests for the deployment artifacts. These are pure file assertions - no
+    mocking, no elevation, no hardware - and they guard the two things that
+    silently break a GPO rollout: task XML that will not parse, and the target
+    path drifting apart between NicFailoverTask.xml and Deploy-NicFailover.ps1.
+#>
+
+BeforeAll {
+    $script:TaskXmlPath   = Join-Path $PSScriptRoot 'NicFailoverTask.xml'
+    $script:DeployPath    = Join-Path $PSScriptRoot 'Deploy-NicFailover.ps1'
+    $script:ExpectedDir   = 'C:\ProgramData\NicFailover'
+}
+
+Describe 'NicFailoverTask.xml' {
+
+    It 'exists' {
+        $script:TaskXmlPath | Should -Exist
+    }
+
+    It 'parses as XML from the file path (regression: encoding declaration)' {
+        # The declaration used to say UTF-16 while the bytes were UTF-8 with no
+        # BOM, so any conforming parser threw 'There is no Unicode byte order
+        # mark. Cannot switch to Unicode.' and schtasks /Create /XML refused it,
+        # meaning the task was never registered on any client.
+        $doc = New-Object System.Xml.XmlDocument
+        { $doc.Load($script:TaskXmlPath) } | Should -Not -Throw
+    }
+
+    It 'declares an encoding matching its actual bytes' {
+        $bytes = [System.IO.File]::ReadAllBytes($script:TaskXmlPath)
+        $hasUtf16Bom = $bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE
+
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.Load($script:TaskXmlPath)
+        $declared = $doc.FirstChild.Encoding
+
+        if ($hasUtf16Bom) {
+            $declared | Should -Match 'utf-16'
+        }
+        else {
+            $declared | Should -Match 'utf-8'
+        }
+    }
+
+    Context 'contents' {
+
+        BeforeAll {
+            $script:Xml = New-Object System.Xml.XmlDocument
+            $script:Xml.Load($script:TaskXmlPath)
+        }
+
+        It 'runs as SYSTEM with highest privileges' {
+            $script:Xml.Task.Principals.Principal.UserId   | Should -Be 'S-1-5-18'
+            $script:Xml.Task.Principals.Principal.RunLevel | Should -Be 'HighestAvailable'
+        }
+
+        It 'has boot, network-event and periodic triggers' {
+            $triggers = $script:Xml.Task.Triggers.ChildNodes | ForEach-Object { $_.LocalName }
+
+            $triggers | Should -Contain 'BootTrigger'
+            $triggers | Should -Contain 'EventTrigger'
+            $triggers | Should -Contain 'CalendarTrigger'
+        }
+
+        It 'polls often enough to recover from a missed network event' {
+            # The polling trigger is what makes -DisableEthernetWhenDown safe and
+            # what backstops a dropped NetworkProfile event.
+            $script:Xml.Task.Triggers.CalendarTrigger.Repetition.Interval | Should -Be 'PT5M'
+        }
+
+        It 'invokes powershell.exe with -NoProfile and a bypassed execution policy' {
+            $script:Xml.Task.Actions.Exec.Command   | Should -Be 'powershell.exe'
+            $script:Xml.Task.Actions.Exec.Arguments | Should -Match '-NoProfile'
+            $script:Xml.Task.Actions.Exec.Arguments | Should -Match '-ExecutionPolicy Bypass'
+        }
+
+        It 'invokes the staged copy of the logic script' {
+            $expected = Join-Path $script:ExpectedDir 'NicFailover.ps1'
+            $script:Xml.Task.Actions.Exec.Arguments | Should -BeLike "*$expected*"
+        }
+    }
+}
+
+Describe 'Deploy-NicFailover.ps1' {
+
+    It 'exists' {
+        $script:DeployPath | Should -Exist
+    }
+
+    It 'targets the same directory the task XML invokes (drift guard)' {
+        # The path is hardcoded in both files with no shared source. If someone
+        # changes one and not the other, deployment stages the script to a
+        # location the task will never run.
+        $deployText = Get-Content -Raw $script:DeployPath
+        $deployText | Should -Match ([regex]::Escape("`$TargetDir  = '$script:ExpectedDir'"))
+
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.Load($script:TaskXmlPath)
+        $doc.Task.Actions.Exec.Arguments | Should -BeLike "*$script:ExpectedDir*"
+    }
+
+    It 'registers the task with a cmdlet, not schtasks.exe (regression: swallowed exit code)' {
+        # $ErrorActionPreference = 'Stop' does not apply to native executables, so
+        # a schtasks failure was discarded by '| Out-Null' and only showed up as a
+        # misleading error from Start-ScheduledTask.
+        #
+        # Tokenize and drop comments before asserting, so the comment above the
+        # Register-ScheduledTask call explaining why schtasks was dropped does not
+        # itself trip the check.
+        $tokens = $null
+        [System.Management.Automation.Language.Parser]::ParseFile(
+            $script:DeployPath, [ref]$tokens, [ref]$null) | Out-Null
+
+        $code = ($tokens |
+            Where-Object { $_.Kind -ne 'Comment' } |
+            ForEach-Object { $_.Text }) -join ' '
+
+        $code | Should -Match 'Register-ScheduledTask'
+        $code | Should -Not -Match 'schtasks'
+    }
+
+    It 'is syntactically valid PowerShell' {
+        $errors = $null
+        [System.Management.Automation.Language.Parser]::ParseFile(
+            $script:DeployPath, [ref]$null, [ref]$errors) | Out-Null
+
+        $errors | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'NicFailover.ps1' {
+
+    It 'is syntactically valid PowerShell' {
+        $errors = $null
+        [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PSScriptRoot 'NicFailover.ps1'), [ref]$null, [ref]$errors) | Out-Null
+
+        $errors | Should -BeNullOrEmpty
+    }
+
+    It 'can be dot-sourced without executing (test harness depends on this)' {
+        Mock Get-NetAdapter { throw 'Get-NetAdapter must not be called at load time' }
+
+        { . (Join-Path $PSScriptRoot 'NicFailover.ps1') } | Should -Not -Throw
+        Should -Invoke Get-NetAdapter -Times 0 -Exactly
+    }
+}

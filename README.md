@@ -7,6 +7,10 @@
 | `NicFailover.ps1` | Logic: disables Wi-Fi when Ethernet has link, re-enables Wi-Fi when Ethernet is down |
 | `NicFailoverTask.xml` | Scheduled Task definition (triggers: boot + network event + every 5 min) |
 | `Deploy-NicFailover.ps1` | Idempotent script to run as a GPO Startup Script |
+| `NicFailover.Tests.ps1` | Pester unit tests for the decision logic (`Get-NetAdapter` mocked) |
+| `Deploy-NicFailover.Tests.ps1` | Pester tests for the deployment artifacts (task XML validity, path drift) |
+
+Only the first three need to go to SYSVOL; the `*.Tests.ps1` files are for development.
 
 ## Step 1 - Copy the files to SYSVOL
 
@@ -60,7 +64,34 @@ Tail the log:
 Get-Content C:\ProgramData\NicFailover\nicfailover.log -Tail 20 -Wait
 ```
 
+Deployment steps are logged with a `[deploy]` tag, so a failed rollout is visible
+here too. `Deploy-NicFailover.ps1` exits nonzero on failure and validates the task
+XML before registering, so a malformed XML shows up as a clear log line rather
+than a confusing "task does not exist" error later.
+
 Unplug/plug the Ethernet cable and confirm Wi-Fi gets disabled/re-enabled accordingly in the log.
+
+The script only logs when it actually changes something, so a run that finds the
+machine already in the right state writes nothing. That is expected.
+
+Also worth checking on a docked laptop: with Wi-Fi disabled by the script, undock
+(or unplug the USB NIC) and confirm Wi-Fi comes back. The Ethernet adapter
+disappears entirely in that case, which is handled explicitly.
+
+## Tests
+
+```powershell
+Install-Module Pester -MinimumVersion 5.5 -Scope CurrentUser -Force -SkipPublisherCheck
+Invoke-Pester
+```
+
+The logic tests mock `Get-NetAdapter`, so they touch no hardware and need no
+elevation. Worth running under **Windows PowerShell 5.1** as well as 7, since the
+scheduled task invokes `powershell.exe` (5.1):
+
+```powershell
+powershell.exe -NoProfile -Command "Invoke-Pester"
+```
 
 ## Rollback
 
@@ -68,6 +99,16 @@ To remove: disable/unlink the GPO, then on each client (or via a separate cleanu
 
 ```powershell
 Unregister-ScheduledTask -TaskName NicFailover -Confirm:$false
-Enable-NetAdapter -Name "Wi-Fi" -Confirm:$false   # re-enable manually if needed
+
+# Re-enable any Wi-Fi adapter the script left disabled. Discovered dynamically
+# rather than assuming the name is "Wi-Fi", matching what the script itself does.
+Get-NetAdapter -Physical |
+    Where-Object {
+        $_.PhysicalMediaType -like '*802.11*' -and
+        -not $_.Virtual -and
+        $_.Status -eq 'Disabled'
+    } |
+    Enable-NetAdapter -Confirm:$false
+
 Remove-Item C:\ProgramData\NicFailover -Recurse -Force
 ```
