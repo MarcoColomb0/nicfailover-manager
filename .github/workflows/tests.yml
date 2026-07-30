@@ -21,16 +21,20 @@ jobs:
           - name: Windows PowerShell 5.1
             shell: powershell
 
+    # The matrix context is not available in a step's own `shell:` key, so the
+    # edition is selected here instead - defaults.run.shell does support it.
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Report edition
-        shell: ${{ matrix.shell }}
         run: $PSVersionTable | Format-List
 
       - name: Install Pester
-        shell: ${{ matrix.shell }}
         run: |
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
@@ -41,7 +45,6 @@ jobs:
           "Pester $((Get-Module Pester).Version)"
 
       - name: Run Pester
-        shell: ${{ matrix.shell }}
         run: |
           Import-Module Pester -MinimumVersion 5.0 -Force
           $cfg = New-PesterConfiguration
