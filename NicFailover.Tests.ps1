@@ -251,7 +251,7 @@ Describe 'Invoke-NicFailover' {
         }
 
         It 'does not re-disable Ethernet that is already disabled' {
-            # 'AdminStatus -ne Disabled' was always true, so every 5-minute poll
+            # 'AdminStatus -ne Disabled' was always true, so every poll
             # re-issued Disable-NetAdapter and wrote a duplicate log line forever.
             Mock Get-NetAdapter { @((New-Ethernet -Status 'NotPresent'), (New-Wifi -Status 'Up')) }
 

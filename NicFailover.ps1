@@ -20,7 +20,7 @@
     WARNING: creates a detection blind spot - re-plugging the cable will not
     trigger anything because the disabled adapter can't report link state.
     Only use this if paired with a separate polling trigger (the scheduled
-    task in NicFailoverTask.xml polls every 5 minutes, which covers this).
+    task in NicFailoverTask.xml polls every minute, which covers this).
 
 .NOTES
     Run as SYSTEM via Scheduled Task (see NicFailoverTask.xml).

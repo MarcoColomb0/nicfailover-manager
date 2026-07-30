@@ -91,10 +91,35 @@ Describe 'NicFailoverTask.xml' {
             $triggers | Should -Contain 'CalendarTrigger'
         }
 
-        It 'polls often enough to recover from a missed network event' {
-            # The polling trigger is what makes -DisableEthernetWhenDown safe and
-            # what backstops a dropped NetworkProfile event.
-            $script:Xml.Task.Triggers.CalendarTrigger.Repetition.Interval | Should -Be 'PT5M'
+        It 'polls at the fastest interval Task Scheduler allows' {
+            # The polling trigger backstops a dropped NetworkProfile event and is
+            # the worst-case time a machine can sit with the wrong adapter state.
+            # PT1M is the floor: PT30S is rejected with 0x80041318.
+            $script:Xml.Task.Triggers.CalendarTrigger.Repetition.Interval | Should -Be 'PT1M'
+        }
+
+        It 'does not let a stuck run suppress more than one poll' {
+            # MultipleInstancesPolicy is IgnoreNew, so a hung instance blocks
+            # subsequent runs until it is killed. Keep the time limit at or below
+            # the poll interval so that window stays bounded.
+            $script:Xml.Task.Settings.MultipleInstancesPolicy | Should -Be 'IgnoreNew'
+            $script:Xml.Task.Settings.ExecutionTimeLimit      | Should -Be 'PT1M'
+        }
+
+        It 'reacts promptly to boot and to network events' {
+            $script:Xml.Task.Triggers.BootTrigger.Delay  | Should -Be 'PT10S'
+            $script:Xml.Task.Triggers.EventTrigger.Delay | Should -Be 'PT2S'
+        }
+
+        It 'is accepted by the Task Scheduler schema itself' {
+            # Stronger than an XML well-formedness check: this validates against
+            # the real schema, so an out-of-range value (e.g. a sub-minute
+            # repetition interval) fails here rather than at deployment.
+            $svc = New-Object -ComObject Schedule.Service
+            $svc.Connect()
+            $definition = $svc.NewTask(0)
+
+            { $definition.XmlText = (Get-Content -Raw $script:TaskXmlPath) } | Should -Not -Throw
         }
 
         It 'invokes powershell.exe with -NoProfile and a bypassed execution policy' {

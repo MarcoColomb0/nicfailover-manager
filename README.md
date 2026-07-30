@@ -5,7 +5,7 @@
 | File | Purpose |
 |---|---|
 | `NicFailover.ps1` | Logic: disables Wi-Fi when Ethernet has link, re-enables Wi-Fi when Ethernet is down |
-| `NicFailoverTask.xml` | Scheduled Task definition (triggers: boot + network event + every 5 min) |
+| `NicFailoverTask.xml` | Scheduled Task definition (triggers: boot + network event + every minute) |
 | `Deploy-NicFailover.ps1` | Idempotent script to run as a GPO Startup Script |
 | `NicFailover.Tests.ps1` | Pester unit tests for the decision logic (`Get-NetAdapter` mocked) |
 | `Deploy-NicFailover.Tests.ps1` | Pester tests for the deployment artifacts (task XML validity, path drift) |
