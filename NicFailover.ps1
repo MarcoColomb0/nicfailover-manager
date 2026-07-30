@@ -6,9 +6,7 @@
 .DESCRIPTION
     Logic:
       - If any physical Ethernet adapter has link (Status = Up)   -> disable Wi-Fi
-      - If no Ethernet adapter has link (all Down/Disconnected)   -> enable Wi-Fi
-      - If no Ethernet adapter is present at all (undocked, USB
-        NIC unplugged, driver removed)                            -> enable Wi-Fi
+      - Otherwise (no link, no cable, or no Ethernet adapter)     -> enable Wi-Fi
       - Ethernet is NEVER disabled by default (see -DisableEthernetWhenDown),
         because a disabled NIC stops generating link-up events, which would
         make it impossible to detect the cable being plugged back in.
@@ -31,6 +29,39 @@
     Structured as functions so the decision logic can be unit tested with
     Get-NetAdapter mocked (see NicFailover.Tests.ps1). Dot-sourcing this file
     defines the functions without running anything.
+
+    ---------------------------------------------------------------------------
+    IMPORTANT - how a DISABLED adapter reports itself
+    ---------------------------------------------------------------------------
+    Measured on real hardware, an administratively disabled Wi-Fi adapter
+    reports:
+
+        Status            : NotPresent      (NOT 'Disabled')
+        AdminStatus       : Down
+        ConnectorPresent  : False
+        HardwareInterface : True
+        PhysicalMediaType : Native 802.11   (preserved)
+        Virtual           : False
+
+    Three consequences drive the filtering below, and getting any of them
+    wrong strands the machine with no connectivity at all:
+
+      1. Get-NetAdapter -PHYSICAL DOES NOT RETURN IT. -Physical filters on
+         ConnectorPresent, which goes False once the miniport driver unloads.
+         So the adapter this script needs to re-enable is invisible to the very
+         switch that looks like the right one. -Physical is NOT used here;
+         HardwareInterface + Virtual are the stable discriminators instead.
+
+      2. Status is 'NotPresent', not 'Disabled'. Filtering out NotPresent
+         adapters therefore also discards every disabled adapter.
+
+      3. 'Disabled' is not an AdminStatus value either - that enum is only
+         Up / Down / Testing (IF-MIB ifAdminStatus). The correct test for
+         "administratively disabled" is AdminStatus -eq 'Down'.
+
+    There is deliberately NO early return on 'no Wi-Fi adapter found'. Any
+    path that can skip the enable-Wi-Fi step risks leaving a machine offline
+    with no way back, which is strictly worse than a redundant enable attempt.
 #>
 
 [CmdletBinding()]
@@ -58,21 +89,32 @@ function Initialize-NicFailoverLog {
     }
 }
 
-# NOTE: -Physical alone is not enough. VMware (VMnet), Check Point VPN, and
-# similar virtual adapters can report PhysicalMediaType '802.3' - identical
-# to a real Ethernet NIC. The 'Virtual' property is the reliable signal
-# (False for real hardware, True for VMware/VPN/Hyper-V/Bluetooth PAN/etc),
-# so it's checked explicitly rather than relying only on -Physical.
-function Get-EthernetAdapter {
-    Get-NetAdapter -Physical | Where-Object {
-        $_.PhysicalMediaType -eq '802.3' -and $_.Virtual -eq $false -and $_.Status -ne 'NotPresent'
+# Real, non-virtual hardware adapters, INCLUDING ones that are currently
+# disabled. See the note in the header for why -Physical is not used and why
+# NotPresent adapters are not filtered out.
+#
+# 'Virtual' remains the reliable way to reject VMware (VMnet), Check Point VPN,
+# Hyper-V and Bluetooth PAN adapters, which can report PhysicalMediaType '802.3'
+# identically to a real Ethernet NIC.
+function Get-PhysicalNetAdapter {
+    Get-NetAdapter | Where-Object {
+        $_.HardwareInterface -eq $true -and $_.Virtual -eq $false
     }
 }
 
+function Get-EthernetAdapter {
+    Get-PhysicalNetAdapter | Where-Object { $_.PhysicalMediaType -eq '802.3' }
+}
+
 function Get-WifiAdapter {
-    Get-NetAdapter -Physical | Where-Object {
-        $_.PhysicalMediaType -like '*802.11*' -and $_.Virtual -eq $false -and $_.Status -ne 'NotPresent'
-    }
+    Get-PhysicalNetAdapter | Where-Object { $_.PhysicalMediaType -like '*802.11*' }
+}
+
+# Administratively disabled. Not Status -eq 'Disabled' (a disabled adapter can
+# report Status 'NotPresent'), and not AdminStatus -eq 'Disabled' (no such value).
+function Test-AdapterDisabled {
+    param($Adapter)
+    $Adapter.AdminStatus -eq 'Down'
 }
 
 function Invoke-NicFailover {
@@ -87,18 +129,18 @@ function Invoke-NicFailover {
         $ethAdapters  = @(Get-EthernetAdapter)
         $wifiAdapters = @(Get-WifiAdapter)
 
-        if ($wifiAdapters.Count -eq 0) {
-            Write-Log "No physical Wi-Fi adapter present. Nothing to do."
+        if ($ethAdapters.Count -eq 0 -and $wifiAdapters.Count -eq 0) {
+            Write-Log "No physical Ethernet or Wi-Fi adapter found. Nothing to do."
             return
         }
 
-        # A disabled Ethernet NIC reports no link state at all, so bring it back
-        # up first - otherwise a machine that was left with Ethernet disabled can
-        # never again be detected as 'cable plugged in'. The adapter needs a few
-        # seconds to negotiate, so this run will still see no link and enable
-        # Wi-Fi; the next event/poll trigger settles the final state.
+        # Keep Ethernet observable: a disabled NIC reports no link state, so a
+        # machine left with Ethernet disabled could never again be detected as
+        # 'cable plugged in'. The adapter needs a few seconds to negotiate, so
+        # this run still sees no link and enables Wi-Fi; the next event or poll
+        # trigger settles the final state.
         if (-not $DisableEthernetWhenDown) {
-            foreach ($eth in @($ethAdapters | Where-Object { $_.Status -eq 'Disabled' })) {
+            foreach ($eth in @($ethAdapters | Where-Object { Test-AdapterDisabled $_ })) {
                 Write-Log "Ethernet '$($eth.Name)' is disabled. Enabling it to keep link detection working."
                 Enable-NetAdapter -Name $eth.Name -Confirm:$false
             }
@@ -108,40 +150,29 @@ function Invoke-NicFailover {
 
         if ($ethLinkUp.Count -gt 0) {
             # --- Ethernet has link: disable Wi-Fi ---
-            foreach ($wifi in $wifiAdapters) {
-                if ($wifi.Status -ne 'Disabled') {
-                    Write-Log "Ethernet link UP on '$($ethLinkUp[0].Name)'. Disabling Wi-Fi '$($wifi.Name)'."
-                    Disable-NetAdapter -Name $wifi.Name -Confirm:$false
-                }
+            foreach ($wifi in @($wifiAdapters | Where-Object { -not (Test-AdapterDisabled $_) })) {
+                Write-Log "Ethernet link UP on '$($ethLinkUp[0].Name)'. Disabling Wi-Fi '$($wifi.Name)'."
+                Disable-NetAdapter -Name $wifi.Name -Confirm:$false
             }
         }
         else {
             # --- No Ethernet link: enable Wi-Fi, optionally disable Ethernet ---
-            # This branch also covers 'no Ethernet adapter present at all'. That
-            # case must NOT bail out early: on a docked laptop the dock's NIC
-            # disappears on undock, and returning here would leave Wi-Fi disabled
-            # with no way back online.
-            if ($ethAdapters.Count -eq 0) {
-                Write-Log "No physical Ethernet adapter present (undocked / NIC removed). Treating as no link."
+            # Reached when the cable is out, when the Ethernet NIC is absent
+            # (undocked), and at boot after shutting down with the cable in -
+            # the case that used to leave Wi-Fi disabled indefinitely.
+            if ($wifiAdapters.Count -eq 0) {
+                Write-Log "No Ethernet link, but no Wi-Fi adapter was found to enable."
             }
 
-            foreach ($wifi in $wifiAdapters) {
-                if ($wifi.Status -eq 'Disabled') {
-                    Write-Log "No Ethernet link. Enabling Wi-Fi '$($wifi.Name)'."
-                    Enable-NetAdapter -Name $wifi.Name -Confirm:$false
-                }
+            foreach ($wifi in @($wifiAdapters | Where-Object { Test-AdapterDisabled $_ })) {
+                Write-Log "No Ethernet link. Enabling Wi-Fi '$($wifi.Name)'."
+                Enable-NetAdapter -Name $wifi.Name -Confirm:$false
             }
 
             if ($DisableEthernetWhenDown) {
-                foreach ($eth in $ethAdapters) {
-                    # Status (not AdminStatus) is what reports 'Disabled'.
-                    # AdminStatus only ever yields Up/Down/Testing, so testing it
-                    # against 'Disabled' was always true and re-issued
-                    # Disable-NetAdapter on every poll.
-                    if ($eth.Status -ne 'Disabled') {
-                        Write-Log "No Ethernet link. Disabling Ethernet '$($eth.Name)' (DisableEthernetWhenDown set)."
-                        Disable-NetAdapter -Name $eth.Name -Confirm:$false
-                    }
+                foreach ($eth in @($ethAdapters | Where-Object { -not (Test-AdapterDisabled $_) })) {
+                    Write-Log "No Ethernet link. Disabling Ethernet '$($eth.Name)' (DisableEthernetWhenDown set)."
+                    Disable-NetAdapter -Name $eth.Name -Confirm:$false
                 }
             }
         }
