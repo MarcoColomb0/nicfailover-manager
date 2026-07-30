@@ -25,6 +25,29 @@ Put all 3 files in the **same folder**, e.g.:
 
 They must stay together - `Deploy-NicFailover.ps1` looks for the other two files via `$PSScriptRoot` (its own folder).
 
+> **Copy `NicFailoverTask.xml` as a file - do not pipe it through PowerShell.**
+> Task Scheduler requires that file to be UTF-16LE with a BOM. Use `Copy-Item`,
+> `robocopy`, or Explorer:
+>
+> ```powershell
+> Copy-Item .\NicFailoverTask.xml \\<domain>\SYSVOL\<domain>\scripts\NicFailover\
+> ```
+>
+> `Get-Content ... | Out-File ...` or `... > file.xml` will **corrupt it**: in
+> Windows PowerShell 5.1 those default to UTF-16 in some cases and UTF-8 in
+> others, and any mismatch between the bytes and the `encoding=` declaration
+> makes the import fail with `0x8004131A` *"the task XML is malformed"* /
+> *"cannot switch to another encoding"* (`0xC00CE56F`).
+>
+> To verify a staged copy is intact:
+>
+> ```powershell
+> $p = '\\<domain>\SYSVOL\<domain>\scripts\NicFailover\NicFailoverTask.xml'
+> '{0:X2} {1:X2}' -f ([System.IO.File]::ReadAllBytes($p))[0..1]   # expect: FF FE
+> $m = New-Object -ComObject MSXML2.DOMDocument.6.0; $m.async = $false
+> if ($m.load($p)) { 'OK' } else { $m.parseError.reason }
+> ```
+
 ## Step 2 - Create/edit the GPO
 
 1. **Group Policy Management Console (GPMC)** -> create a new GPO (e.g. `NicFailover - Ethernet-WiFi Exclusivity`) or use an existing laptops GPO

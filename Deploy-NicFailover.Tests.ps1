@@ -26,6 +26,35 @@ Describe 'NicFailoverTask.xml' {
         { $doc.Load($script:TaskXmlPath) } | Should -Not -Throw
     }
 
+    It 'loads in MSXML, the parser Task Scheduler actually uses' {
+        # This is the check that matters. System.Xml is more forgiving than MSXML,
+        # so a file can pass the test above and still be rejected by the Task
+        # Scheduler import with SCHED_E_MALFORMEDXML (0x8004131A) /
+        # "Switch from current encoding to specified encoding not supported"
+        # (0xC00CE56F). Assert against MSXML directly.
+        $msxml = New-Object -ComObject MSXML2.DOMDocument.6.0
+        $msxml.async = $false
+        $loaded = $msxml.load($script:TaskXmlPath)
+
+        $reason = if ($loaded) { '' } else {
+            '0x{0:X8}: {1}' -f $msxml.parseError.errorCode, $msxml.parseError.reason.Trim()
+        }
+        $reason | Should -BeNullOrEmpty
+        $loaded | Should -BeTrue
+    }
+
+    It 'is UTF-16LE with a BOM, the format Task Scheduler emits and expects' {
+        # Guards against a well-meaning re-encode to UTF-8. Note that a UTF-8
+        # copy also breaks silently if anything pipes the file through
+        # Out-File in Windows PowerShell 5.1, which defaults to UTF-16 and would
+        # leave a utf-8 declaration on UTF-16 bytes.
+        $bytes = [System.IO.File]::ReadAllBytes($script:TaskXmlPath)
+
+        $bytes.Length | Should -BeGreaterThan 2
+        $bytes[0] | Should -Be 0xFF
+        $bytes[1] | Should -Be 0xFE
+    }
+
     It 'declares an encoding matching its actual bytes' {
         $bytes = [System.IO.File]::ReadAllBytes($script:TaskXmlPath)
         $hasUtf16Bom = $bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE

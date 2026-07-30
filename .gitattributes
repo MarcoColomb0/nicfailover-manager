@@ -1,0 +1,18 @@
+# Task Scheduler wants its XML as UTF-16LE with a BOM - that is what
+# Export-ScheduledTask emits, and what the GUI import, schtasks.exe and
+# Register-ScheduledTask all accept without complaint.
+#
+# Mark it binary (-text) so git never applies EOL conversion: rewriting 0x0A as
+# 0x0D 0x0A inside a 2-byte encoding would corrupt the file, and the resulting
+# byte/declaration mismatch surfaces only as SCHED_E_MALFORMEDXML (0x8004131A)
+# "the task XML is malformed" at import time.
+#
+# The cost is that git shows no textual diff for this file. That is deliberate:
+# this file has already broken twice on encoding, so exact byte round-tripping
+# matters more here than readable diffs.
+NicFailoverTask.xml -text
+
+# Everything else: normal text handling.
+*.ps1 text
+*.md   text
+*.yml  text
