@@ -76,7 +76,10 @@ $LogFile = Join-Path $LogDir 'nicfailover.log'
 function Write-Log {
     param([string]$Message)
     $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-    "$ts  $Message" | Out-File -FilePath $LogFile -Append -Encoding utf8
+    # Logging must never be the thing that breaks the run. A standard user has
+    # no write access to a log directory created by SYSTEM, and an unhandled
+    # throw here would replace a useful diagnostic with a stack trace.
+    try { "$ts  $Message" | Out-File -FilePath $LogFile -Append -Encoding utf8 } catch { }
 }
 
 function Initialize-NicFailoverLog {
@@ -87,6 +90,22 @@ function Initialize-NicFailoverLog {
     if ((Test-Path $LogFile) -and ((Get-Item $LogFile).Length -gt 2MB)) {
         Move-Item $LogFile "$LogFile.old" -Force
     }
+}
+
+function Get-CurrentIdentityName {
+    try { [Security.Principal.WindowsIdentity]::GetCurrent().Name } catch { 'unknown' }
+}
+
+# Enable-NetAdapter / Disable-NetAdapter require elevation. Under the scheduled
+# task this is always true (the task runs as S-1-5-18), so a false here means
+# the script is being run by hand and cannot change anything.
+function Test-Elevated {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        (New-Object Security.Principal.WindowsPrincipal $identity).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    catch { $false }
 }
 
 # Real, non-virtual hardware adapters, INCLUDING ones that are currently
@@ -123,9 +142,17 @@ function Invoke-NicFailover {
         [switch]$DisableEthernetWhenDown
     )
 
-    Initialize-NicFailoverLog
-
     try {
+        # Inside the try: as a standard user, creating the log directory under
+        # C:\ProgramData can fail, and an escape here would abort the run before
+        # anything could be recorded about why.
+        Initialize-NicFailoverLog
+
+        if (-not (Test-Elevated)) {
+            Write-Log ("WARNING: not running elevated (identity: {0}). Enable/Disable-NetAdapter will be denied. " -f (Get-CurrentIdentityName) +
+                       "This script is meant to run as SYSTEM via the NicFailover scheduled task, not by hand from a user session.")
+        }
+
         $ethAdapters  = @(Get-EthernetAdapter)
         $wifiAdapters = @(Get-WifiAdapter)
 
@@ -178,7 +205,9 @@ function Invoke-NicFailover {
         }
     }
     catch {
-        Write-Log "ERROR: $($_.Exception.Message)"
+        # Record who we were. 'Access is denied' is meaningless without knowing
+        # whether the run was SYSTEM or an unprivileged user session.
+        Write-Log "ERROR (identity: $(Get-CurrentIdentityName)): $($_.Exception.Message)"
     }
 }
 

@@ -72,6 +72,56 @@ Describe 'Invoke-NicFailover' {
         Mock Initialize-NicFailoverLog {}
         Mock Enable-NetAdapter {}
         Mock Disable-NetAdapter {}
+        # Under the scheduled task this is always true (runs as SYSTEM). Pinned
+        # so results do not depend on how the suite itself was launched.
+        Mock Test-Elevated { $true }
+    }
+
+    Context 'running without elevation' {
+
+        It 'warns that adapter changes will be denied' {
+            Mock Test-Elevated { $false }
+            Mock Get-NetAdapter { @((New-Ethernet -Status 'Disconnected'), (New-DisabledWifi)) }
+
+            Invoke-NicFailover
+
+            Should -Invoke Write-Log -Times 1 -Exactly `
+                -ParameterFilter { $Message -like 'WARNING: not running elevated*' }
+        }
+
+        It 'still attempts the work rather than bailing out' {
+            # The warning is diagnostic only. Refusing to act would be worse:
+            # the task itself runs as SYSTEM, where the check always passes.
+            Mock Test-Elevated { $false }
+            Mock Get-NetAdapter { @((New-Ethernet -Status 'Disconnected'), (New-DisabledWifi)) }
+
+            Invoke-NicFailover
+
+            Should -Invoke Enable-NetAdapter -Times 1 -Exactly `
+                -ParameterFilter { $Name -eq 'Wi-Fi' }
+        }
+
+        It 'records the identity when an adapter change is denied' {
+            Mock Test-Elevated { $false }
+            Mock Get-NetAdapter { @((New-Ethernet -Status 'Disconnected'), (New-DisabledWifi)) }
+            Mock Enable-NetAdapter { throw 'Access is denied.' }
+
+            { Invoke-NicFailover } | Should -Not -Throw
+
+            Should -Invoke Write-Log -Times 1 -Exactly `
+                -ParameterFilter { $Message -like 'ERROR (identity: *Access is denied.*' }
+        }
+    }
+
+    Context 'logging failures never break the run' {
+
+        It 'survives a log directory it cannot create' {
+            # A standard user has no write access to a SYSTEM-created folder.
+            Mock Initialize-NicFailoverLog { throw 'Access to the path is denied.' }
+            Mock Get-NetAdapter { @(New-DisabledWifi) }
+
+            { Invoke-NicFailover } | Should -Not -Throw
+        }
     }
 
     Context 'boot with the cable unplugged after shutting down with it plugged in' {
@@ -270,7 +320,7 @@ Describe 'Invoke-NicFailover' {
             { Invoke-NicFailover } | Should -Not -Throw
 
             Should -Invoke Write-Log -Times 1 -Exactly `
-                -ParameterFilter { $Message -like 'ERROR: *RPC server is unavailable*' }
+                -ParameterFilter { $Message -like 'ERROR (identity: *RPC server is unavailable*' }
         }
     }
 }

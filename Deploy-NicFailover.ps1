@@ -43,9 +43,30 @@ try {
         New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
     }
 
-    Write-DeployLog "Deployment starting from '$SourceDir'."
+    $identity = try { [Security.Principal.WindowsIdentity]::GetCurrent().Name } catch { 'unknown' }
+    Write-DeployLog "Deployment starting from '$SourceDir' as '$identity'."
 
     # --- Preflight ---------------------------------------------------------
+    # Registering a scheduled task and writing under C:\ProgramData both need
+    # elevation. This is recorded as a WARNING and deliberately NOT enforced:
+    # the run continues and Register-ScheduledTask below decides. Refusing here
+    # would gate every deployment on this check being correct for SYSTEM, and a
+    # false negative would break every client - a much worse failure than the
+    # confusing error it is meant to pre-empt. Let the real operation arbitrate.
+    $isElevated = try {
+        (New-Object Security.Principal.WindowsPrincipal(
+            [Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole(
+                [Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { $false }
+
+    if (-not $isElevated) {
+        Write-DeployLog ("WARNING: '$identity' does not appear to hold administrative rights; " +
+                         "task registration will probably fail. As a GPO Computer Startup Script this runs as " +
+                         "NT AUTHORITY\SYSTEM - check the GPO is linked to the OU holding the COMPUTER objects " +
+                         "and that the client has rebooted. To deploy by hand, use an elevated PowerShell session. " +
+                         "Continuing anyway.")
+    }
+
     foreach ($required in @($ScriptSrc, $TaskXmlSrc)) {
         if (-not (Test-Path $required)) {
             throw "Required source file not found: '$required'. Deploy-NicFailover.ps1 must sit in the same folder as NicFailover.ps1 and NicFailoverTask.xml."
