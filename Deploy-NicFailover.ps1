@@ -17,7 +17,10 @@
 #>
 
 [CmdletBinding()]
-param()
+param(
+    # Skip the Energy Saver power-policy change (see Set-EnergySaverAutoEnableOff).
+    [switch]$SkipEnergySaverPolicy
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -36,6 +39,75 @@ function Write-DeployLog {
     Write-Verbose $line
     # Never let logging itself break the deployment.
     try { $line | Out-File -FilePath $LogFile -Append -Encoding utf8 } catch { }
+}
+
+<#
+    Windows 11 24H2+ Energy Saver defers scheduled-task triggers unless the task
+    runs under an interactive logon type. This task runs as SYSTEM, which it must
+    in order to change adapter state, so its triggers are held until the machine
+    leaves Energy Saver - typically when it is plugged in. Setting the DC
+    auto-enable threshold to 0 stops Energy Saver switching itself on.
+
+    Caveats, both unavoidable:
+      - This only stops AUTOMATIC activation. A user can still turn Energy Saver
+        on by hand from Quick Settings, and Windows exposes no supported way to
+        prevent that.
+      - It is a machine-wide power policy affecting every user of the device.
+
+    Applied to every power scheme, since SCHEME_CURRENT only covers the active
+    one and a user switching plans would otherwise lose the setting. Failures
+    here are logged and ignored; they must never fail the deployment.
+#>
+function Set-EnergySaverAutoEnableOff {
+    # Desktops have no battery and no Energy Saver settings.
+    $battery = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue
+    if (-not $battery) {
+        Write-DeployLog "No battery present; skipping Energy Saver policy."
+        return
+    }
+
+    # Probe before writing: on builds predating Energy Saver these settings do
+    # not exist, and blindly setting an unknown power key is worse than skipping
+    # with a clear log line.
+    #
+    # /qh, NOT /q - both settings are HIDDEN. Plain 'powercfg /q' returns the
+    # subgroup with no settings under it, so a probe using /q finds nothing and
+    # silently skips on every machine.
+    $probe = & powercfg.exe /qh SCHEME_CURRENT SUB_ENERGYSAVER 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0 -or $probe -notmatch 'ESBATTTHRESHOLD') {
+        Write-DeployLog ("WARNING: Energy Saver threshold (ESBATTTHRESHOLD) not found via powercfg /qh; " +
+                         "skipping. This Windows build may predate Energy Saver. powercfg said: " +
+                         ($probe -replace '\s+', ' ').Trim())
+        return
+    }
+
+    $schemes = @(
+        & powercfg.exe /list 2>&1 |
+            ForEach-Object { if ($_ -match '([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})') { $Matches[1] } }
+    )
+    if ($schemes.Count -eq 0) {
+        Write-DeployLog "WARNING: could not enumerate power schemes; skipping Energy Saver policy."
+        return
+    }
+
+    # Both are needed, on DC only (AC already defaults to off):
+    #   ESBATTTHRESHOLD 0 - battery % at which Energy Saver switches itself on.
+    #                       0 means never. Observed default: 30.
+    #   ESPOLICY        0 - 'User' rather than 'Aggressive', so Energy Saver
+    #                       activates only when the user asks for it.
+    # Setting the threshold alone leaves the policy aggressive.
+    foreach ($scheme in $schemes) {
+        foreach ($setting in 'ESBATTTHRESHOLD', 'ESPOLICY') {
+            & powercfg.exe /setdcvalueindex $scheme SUB_ENERGYSAVER $setting 0 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Write-DeployLog "WARNING: failed to set $setting on scheme $scheme (exit $LASTEXITCODE)."
+            }
+        }
+    }
+
+    # Re-activate so the change takes effect immediately.
+    & powercfg.exe /setactive SCHEME_CURRENT 2>&1 | Out-Null
+    Write-DeployLog "Energy Saver auto-enable disabled (ESBATTTHRESHOLD=0, ESPOLICY=User) on $($schemes.Count) power scheme(s)."
 }
 
 try {
@@ -116,6 +188,15 @@ try {
 
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
     Write-DeployLog "Registered scheduled task '$TaskName' (State: $($task.State))."
+
+    # Isolated: a power-policy failure must not fail an otherwise good deployment.
+    if ($SkipEnergySaverPolicy) {
+        Write-DeployLog "Energy Saver policy skipped (-SkipEnergySaverPolicy)."
+    }
+    else {
+        try { Set-EnergySaverAutoEnableOff }
+        catch { Write-DeployLog "WARNING: Energy Saver policy failed: $($_.Exception.Message)" }
+    }
 
     # Run it once immediately so machines get correct state right after
     # deployment, without waiting for the next network event.

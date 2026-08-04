@@ -111,6 +111,22 @@ Describe 'NicFailoverTask.xml' {
             $script:Xml.Task.Triggers.EventTrigger.Delay | Should -Be 'PT2S'
         }
 
+        It 'omits IdleSettings and MaintenanceSettings (Energy Saver conditions)' {
+            # Windows 11 24H2+ Energy Saver defers a task's triggers if it uses
+            # IdleSettings or MaintenanceSettings. Removing them satisfies two of
+            # the three documented conditions; the third (an interactive logon
+            # type) is incompatible with needing SYSTEM to change adapters, so it
+            # cannot be met - see the Energy Saver note in the README.
+            $script:Xml.Task.Settings.IdleSettings        | Should -BeNullOrEmpty
+            $script:Xml.Task.Settings.MaintenanceSettings | Should -BeNullOrEmpty
+        }
+
+        It 'is not suppressed by battery conditions' {
+            $script:Xml.Task.Settings.DisallowStartIfOnBatteries | Should -Be 'false'
+            $script:Xml.Task.Settings.StopIfGoingOnBatteries     | Should -Be 'false'
+            $script:Xml.Task.Settings.StartWhenAvailable         | Should -Be 'true'
+        }
+
         It 'is accepted by the Task Scheduler schema itself' {
             # Stronger than an XML well-formedness check: this validates against
             # the real schema, so an out-of-range value (e.g. a sub-minute
@@ -179,6 +195,22 @@ Describe 'Deploy-NicFailover.ps1' {
             $script:DeployPath, [ref]$null, [ref]$errors) | Out-Null
 
         $errors | Should -BeNullOrEmpty
+    }
+
+    It 'exposes an opt-out for the Energy Saver power policy' {
+        # Changing machine-wide power policy is intrusive enough to need an
+        # escape hatch that does not require editing the script.
+        $deployText = Get-Content -Raw $script:DeployPath
+        $deployText | Should -Match '\$SkipEnergySaverPolicy'
+    }
+
+    It 'probes for the Energy Saver setting before writing it' {
+        # The setting name could not be verified on the dev machine (no battery),
+        # so the code must confirm ESBATTTHRESHOLD exists rather than blindly
+        # setting an unknown power key.
+        $deployText = Get-Content -Raw $script:DeployPath
+        $deployText | Should -Match 'ESBATTTHRESHOLD'
+        $deployText | Should -Match 'notmatch\s+.ESBATTTHRESHOLD'
     }
 }
 

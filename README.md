@@ -101,6 +101,52 @@ Also worth checking on a docked laptop: with Wi-Fi disabled by the script, undoc
 (or unplug the USB NIC) and confirm Wi-Fi comes back. The Ethernet adapter
 disappears entirely in that case, which is handled explicitly.
 
+## Energy Saver (Windows 11 24H2+)
+
+Energy Saver defers Task Scheduler triggers unless the task meets **all three**
+of Microsoft's documented conditions: it must not use `IdleSettings`, must not
+use `MaintenanceSettings`, and must run under an interactive logon type
+(`TASK_LOGON_INTERACTIVE_TOKEN` / `TASK_LOGON_GROUP`).
+
+This task satisfies the first two, but **cannot satisfy the third**: changing
+adapter state requires elevation, so it runs as SYSTEM. On a client where a
+standard user is logged on, an interactive-token task could not enable or
+disable an adapter at all. There is no task-level way around this.
+
+Symptom: on very low battery the task appears dead, then runs the moment the
+machine is plugged in. Triggers are *delayed*, not dropped.
+
+`Deploy-NicFailover.ps1` therefore stops Energy Saver switching itself on, across
+every power scheme. Both settings are needed on DC — the threshold alone leaves
+the policy aggressive:
+
+```powershell
+powercfg /setdcvalueindex <scheme> SUB_ENERGYSAVER ESBATTTHRESHOLD 0  # % at which it self-enables; 0 = never (default 30)
+powercfg /setdcvalueindex <scheme> SUB_ENERGYSAVER ESPOLICY        0  # 'User' instead of 'Aggressive'
+```
+
+Both settings are **hidden**, so `powercfg /q` shows the subgroup as empty —
+use `/qh` to see or verify them.
+
+Two limits worth knowing:
+
+- It only stops **automatic** activation. A user can still enable Energy Saver
+  by hand from Quick Settings, and Windows offers no supported way to block it.
+- It is a **machine-wide power policy** and affects battery life for everyone
+  using the device.
+
+Skip it with `Deploy-NicFailover.ps1 -SkipEnergySaverPolicy`. The script probes
+for `ESBATTTHRESHOLD` first and skips with a logged warning on builds that
+predate Energy Saver, and never fails deployment if the change does not apply.
+
+To check a client (note `/qh`, not `/q`):
+
+```powershell
+powercfg /qh SCHEME_CURRENT SUB_ENERGYSAVER
+```
+
+Expect `ESBATTTHRESHOLD` and `ESPOLICY` to both show a DC index of `0x00000000`.
+
 ## Tests
 
 ```powershell
